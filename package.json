@@ -16,7 +16,13 @@
     "test:core:api": "node --test --test-concurrency=1 tests/core-flow-api.test.mjs",
     "test:core:web": "playwright test",
     "test:core": "npm run test:core:backend && npm run test:core:api && npm run test:core:web",
-    "test:operations": "node --test tests/operations-config.test.mjs",
+    "test:operations": "node --test tests/operations-config.test.mjs tests/analytics-config.test.mjs",
+    "analytics:setup": "node deploy/analytics/control.mjs setup",
+    "analytics:up": "node deploy/analytics/control.mjs up",
+    "analytics:refresh": "node deploy/analytics/control.mjs refresh",
+    "analytics:demo": "node deploy/analytics/control.mjs demo",
+    "analytics:verify": "node deploy/analytics/control.mjs verify",
+    "analytics:down": "node deploy/analytics/control.mjs down",
     "smoke:demo": "node deploy/operations/demo-smoke.mjs"
   },
   "devDependencies": {
