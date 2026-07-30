@@ -1,0 +1,271 @@
+x-analytics-hadoop: &analytics-hadoop
+  image: gray-analytics-hadoop:3.5.0
+  profiles: ["analytics"]
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - default
+
+x-analytics-spark: &analytics-spark
+  image: gray-analytics-spark:4.1.2
+  profiles: ["analytics"]
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - default
+
+services:
+  analytics-namenode:
+    <<: *analytics-hadoop
+    build:
+      context: .
+      dockerfile: deploy/analytics/docker/hadoop.Dockerfile
+      provenance: false
+      args:
+        HADOOP_VERSION: "3.5.0"
+    hostname: analytics-namenode
+    environment:
+      HADOOP_ROLE: namenode
+      HADOOP_HEAPSIZE_MAX: "512"
+    ports:
+      - "127.0.0.1:9870:9870"
+    volumes:
+      - analytics_namenode:/var/lib/hadoop-hdfs/name
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9870/jmx?qry=Hadoop:service=NameNode,name=NameNodeStatus | grep -q 'active'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 768m
+
+  analytics-datanode:
+    <<: *analytics-hadoop
+    hostname: analytics-datanode
+    environment:
+      HADOOP_ROLE: datanode
+      HADOOP_HEAPSIZE_MAX: "512"
+    volumes:
+      - analytics_datanode:/var/lib/hadoop-hdfs/data
+    depends_on:
+      analytics-namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9864/jmx?qry=Hadoop:service=DataNode,name=DataNodeInfo | grep -q 'DatanodeHostname'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 768m
+
+  analytics-resourcemanager:
+    <<: *analytics-hadoop
+    hostname: analytics-resourcemanager
+    environment:
+      HADOOP_ROLE: resourcemanager
+      YARN_RESOURCEMANAGER_HEAPSIZE: "512"
+    ports:
+      - "127.0.0.1:8088:8088"
+    depends_on:
+      analytics-namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8088/ws/v1/cluster/info | grep -q 'STARTED'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 768m
+
+  analytics-nodemanager:
+    <<: *analytics-hadoop
+    hostname: analytics-nodemanager
+    environment:
+      HADOOP_ROLE: nodemanager
+      YARN_NODEMANAGER_HEAPSIZE: "512"
+    volumes:
+      - analytics_yarn_local:/var/lib/hadoop-yarn/local
+      - analytics_yarn_logs:/var/lib/hadoop-yarn/logs
+    depends_on:
+      analytics-resourcemanager:
+        condition: service_healthy
+      analytics-datanode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8042/ws/v1/node/info | grep -q '\"nodeHealthy\":true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 4608m
+
+  analytics-historyserver:
+    <<: *analytics-hadoop
+    hostname: analytics-historyserver
+    environment:
+      HADOOP_ROLE: historyserver
+      HADOOP_JOB_HISTORYSERVER_HEAPSIZE: "384"
+    ports:
+      - "127.0.0.1:19888:19888"
+    depends_on:
+      analytics-namenode:
+        condition: service_healthy
+      analytics-datanode:
+        condition: service_healthy
+      analytics-resourcemanager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19888/ws/v1/history/info | grep -q 'startedOn'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    mem_limit: 512m
+
+  analytics-spark-history:
+    <<: *analytics-spark
+    build:
+      context: .
+      dockerfile: deploy/analytics/docker/spark.Dockerfile
+      provenance: false
+      args:
+        HADOOP_VERSION: "3.5.0"
+        SPARK_VERSION: "4.1.2"
+        MYSQL_CONNECTOR_VERSION: "9.7.0"
+    hostname: analytics-spark-history
+    command: ["history"]
+    ports:
+      - "127.0.0.1:18080:18080"
+    depends_on:
+      analytics-namenode:
+        condition: service_healthy
+      analytics-datanode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/api/v1/applications >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    mem_limit: 768m
+    restart: unless-stopped
+
+  analytics-spark-thrift:
+    <<: *analytics-spark
+    hostname: analytics-spark-thrift
+    command: ["thrift"]
+    volumes:
+      - analytics_spark_metastore:/var/lib/spark-metastore
+      - ./deploy/analytics/spark/catalog.sql:/opt/gray-analytics/catalog.sql:ro
+    depends_on:
+      analytics-namenode:
+        condition: service_healthy
+      analytics-datanode:
+        condition: service_healthy
+      analytics-resourcemanager:
+        condition: service_healthy
+      analytics-nodemanager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 3 bash -c '</dev/tcp/127.0.0.1/10000'"]
+      interval: 10s
+      timeout: 5s
+      retries: 45
+      start_period: 60s
+    mem_limit: 1280m
+    restart: unless-stopped
+
+  analytics-superset-db:
+    image: postgres:17.5-alpine
+    profiles: ["analytics"]
+    environment:
+      POSTGRES_DB: superset
+      POSTGRES_USER: superset
+      POSTGRES_PASSWORD: ${ANALYTICS_SUPERSET_DB_PASSWORD:?Run npm run analytics:setup first}
+    volumes:
+      - analytics_superset_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U superset -d superset"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+    mem_limit: 512m
+    restart: unless-stopped
+
+  analytics-superset:
+    image: gray-analytics-superset:6.0.0
+    build:
+      context: .
+      dockerfile: deploy/analytics/docker/superset.Dockerfile
+      provenance: false
+      args:
+        SUPERSET_VERSION: "6.0.0"
+    profiles: ["analytics"]
+    environment:
+      SUPERSET_SECRET_KEY: ${ANALYTICS_SUPERSET_SECRET_KEY:?Run npm run analytics:setup first}
+      SUPERSET_ADMIN_USERNAME: ${ANALYTICS_SUPERSET_ADMIN_USERNAME:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${ANALYTICS_SUPERSET_ADMIN_PASSWORD:?Run npm run analytics:setup first}
+      SUPERSET_ADMIN_EMAIL: ${ANALYTICS_SUPERSET_ADMIN_EMAIL:-admin@gray.local}
+      SUPERSET_DATABASE_URI: postgresql+psycopg2://superset:${ANALYTICS_SUPERSET_DB_PASSWORD}@analytics-superset-db:5432/superset
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SCARF_ANALYTICS: "false"
+    ports:
+      - "127.0.0.1:${ANALYTICS_SUPERSET_PORT:-8089}:8088"
+    volumes:
+      - ./deploy/analytics/superset:/opt/gray-analytics/superset:ro
+    depends_on:
+      analytics-superset-db:
+        condition: service_healthy
+      analytics-spark-thrift:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8088/health | grep -q OK"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+    mem_limit: 1280m
+    restart: unless-stopped
+
+  analytics-etl:
+    <<: *analytics-spark
+    profiles: ["analytics-job"]
+    command: ["etl"]
+    env_file:
+      - ./.secrets/analytics.env
+    environment:
+      ANALYTICS_MYSQL_URL: jdbc:mysql://mysql:3306/gray_anime?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
+      ANALYTICS_MYSQL_USER: gray_analytics
+      ANALYTICS_GENERATED_DIR: /opt/gray-analytics/generated
+    volumes:
+      - ./deploy/analytics/jobs:/opt/gray-analytics/jobs:ro
+      - ./deploy/analytics/generated:/opt/gray-analytics/generated:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+      analytics-namenode:
+        condition: service_healthy
+      analytics-datanode:
+        condition: service_healthy
+      analytics-resourcemanager:
+        condition: service_healthy
+      analytics-nodemanager:
+        condition: service_healthy
+    mem_limit: 1280m
+
+volumes:
+  analytics_namenode:
+  analytics_datanode:
+  analytics_yarn_local:
+  analytics_yarn_logs:
+  analytics_spark_metastore:
+  analytics_superset_db:
